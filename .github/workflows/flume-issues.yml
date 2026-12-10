@@ -1,0 +1,36 @@
+# Flume's reusable workflow for a client repository's issues, kept apart from
+# flume.yml so repositories that only send pull requests grant nothing more.
+# A client repository calls it from the short workflow in the README, on its
+# issues events and a daily sweep: it sends the issues to Flume for a PM to
+# triage and adds the labels Flume answers with. Published from Flume's
+# repository by scripts/publish-action.sh (SPEC 8.37, docs/INFRA.md "GitHub").
+name: Flume issues
+
+on:
+  workflow_call:
+    inputs:
+      flume-url:
+        description: Flume's address
+        type: string
+        default: https://flume.zestdev.uk
+    secrets:
+      FLUME_TOKEN:
+        description: The repository's token, from the Flume project's settings page
+        required: true
+
+jobs:
+  issues:
+    name: issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # No concurrency group: GitHub keeps one pending run per group and drops
+    # the rest, which would lose issue events. Flume takes posts one at a time
+    # per repository and ignores a report older than the one it holds.
+    permissions:
+      issues: write
+    steps:
+      - uses: TandemCreativeDev/flume-action@v1
+        with:
+          mode: issues
+          flume-token: ${{ secrets.FLUME_TOKEN }}
+          flume-url: ${{ inputs.flume-url }}

@@ -1,4 +1,4 @@
-// Flume's GitHub Action (SPEC 8.37, docs/INFRA.md "GitHub"). Two modes:
+// Flume's GitHub Action (SPEC 8.37, docs/INFRA.md "GitHub"). Three modes:
 //
 // - check: fails unless the pull request names a Flume key after Closes,
 //   Fixes, Resolves or Part of, or has the no-ticket label, explaining how to
@@ -7,8 +7,17 @@
 //   posts a new comment for each event saying where each item moved, so the
 //   pull request keeps a record. Anything that didn't move as asked, and any
 //   failure to reach Flume, tags the pull request's author.
+// - issues: sends the repository's issues to Flume for a PM to triage: the
+//   one issue an issues event is about, or every open issue in a sweep (on a
+//   schedule or run by hand). Flume answers with the labels each should carry
+//   (flume:<KEY> once a PM has made or attached an item, flume:dismissed once
+//   dismissed) and the Action adds any it lacks; it never removes a label.
+//   Flume never closes an issue because a sweep left it out: it names the ones
+//   it holds open that weren't listed, and the Action asks GitHub about each.
 //
-// Both skip pull requests a bot opened and any not into the default branch.
+// The check skips pull requests a bot opened; the sync sends them, and Flume
+// moves nothing they name. Any base counts, so stacked layers are checked and
+// linked; Flume finishes nothing until work reaches the default branch.
 // No dependencies: it runs on the runner's Node with fetch.
 
 import { readFileSync } from "node:fs"
@@ -21,6 +30,8 @@ const githubToken = input("github-token")
 const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"))
 const pr = event.pull_request
 const repo = event.repository
+// A scheduled run's event may carry no repository; the runner always names it.
+const repoName = repo?.full_name ?? process.env.GITHUB_REPOSITORY
 const api = process.env.GITHUB_API_URL || "https://api.github.com"
 
 /** A comment's hidden marker, one per mode. */
@@ -68,8 +79,10 @@ async function approved() {
 
 function skipped() {
   if (!pr) return "Not a pull request event"
-  if (pr.user?.type === "Bot") return "Opened by a bot"
-  if (pr.base?.ref !== repo.default_branch) return `Into ${pr.base?.ref}, not ${repo.default_branch}`
+  // A bot's pull request needs no ticket, but its sync is recorded: Flume moves
+  // nothing it names, and its merge carries the layers merged into its branch.
+  // Dependabot's runs get no secrets, so a bot's sync without a token is skipped too.
+  if (pr.user?.type === "Bot" && (mode === "check" || !input("flume-token"))) return "Opened by a bot"
   return null
 }
 
@@ -82,6 +95,104 @@ async function record(body) {
   const latest = (await allComments()).filter((c) => c.body?.includes(marker("sync"))).at(-1)
   if (latest?.body === text) return
   await github(`/repos/${repo.full_name}/issues/${pr.number}/comments`, { method: "POST", body: JSON.stringify({ body: text }) })
+}
+
+/** The issue in Flume's shape. An issue GitHub no longer has comes with no title or author, so Flume keeps its own. */
+const asIssue = (i) => ({ number: i.number, url: i.html_url, title: i.title ?? null, state: i.state, author: i.user?.login ?? null, updatedAt: i.updated_at ?? null })
+
+/** A GitHub read that refuses anything but success, so a sweep never posts a list it couldn't read whole. */
+async function githubRead(path) {
+  const res = await fetch(`${api}${path}`, { headers: { authorization: `Bearer ${githubToken}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } })
+  if (!res.ok) throw new Error(`GitHub GET ${path}: ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+/** Every open issue, however many pages; pull requests, which GitHub lists as issues too, left out. */
+async function openIssues() {
+  const all = []
+  for (let page = 1; ; page++) {
+    const batch = await githubRead(`/repos/${repoName}/issues?state=open&per_page=100&page=${page}`)
+    if (!Array.isArray(batch)) throw new Error("GitHub's list of issues wasn't a list")
+    all.push(...batch.filter((i) => !i.pull_request))
+    if (batch.length < 100) return all
+  }
+}
+
+/** What GitHub says of one issue Flume holds open. Deleted (404, 410) or transferred elsewhere, it posts as closed. */
+async function issueNow(number) {
+  const path = `/repos/${repoName}/issues/${number}`
+  const gone = { number, html_url: `https://github.com/${repoName}/issues/${number}`, title: null, state: "closed", user: null, updated_at: null, labels: [] }
+  const res = await fetch(`${api}${path}`, { headers: { authorization: `Bearer ${githubToken}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } })
+  if (res.status === 404 || res.status === 410) return gone
+  if (!res.ok) throw new Error(`GitHub GET ${path}: ${res.status} ${await res.text()}`)
+  const issue = await res.json()
+  // A transferred issue redirects to its new repository.
+  return issue.html_url?.toLowerCase() === gone.html_url.toLowerCase() ? issue : gone
+}
+
+const made = new Set()
+/** Makes the label in the repository if it isn't there yet, so adding it never rests on GitHub making it. */
+async function ensureLabel(name) {
+  if (made.has(name)) return
+  if (!(await github(`/repos/${repoName}/labels/${encodeURIComponent(name)}`))) {
+    const description = name === "flume:dismissed" ? "Dismissed from Flume's triage queue" : "The Flume item this issue became"
+    await github(`/repos/${repoName}/labels`, { method: "POST", body: JSON.stringify({ name, color: "ededed", description }) })
+  }
+  made.add(name)
+}
+
+/** As many issues as one post carries: core's ISSUES_PER_POST, which a core test holds this to. */
+const PER_POST = 200
+
+/**
+ * Posts issues to Flume and adds the labels it answers that each lacks. With
+ * open (a sweep's last post), Flume also answers with the issues it holds open
+ * that aren't in it. Returns Flume's answer.
+ */
+async function postIssues(list, open) {
+  const token = input("flume-token")
+  if (!token) throw new Error("Set the FLUME_TOKEN secret: a repository token from the Flume project's settings page.")
+  const res = await fetch(`${input("flume-url", "https://flume.zestdev.uk").replace(/\/+$/, "")}/api/github`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ kind: "issues", repository: repoName, issues: list.map(asIssue), ...(open ? { open } : {}) }),
+  })
+  const answer = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(`Flume answered ${res.status}: ${answer.error ?? "no reason given"}`)
+  const has = new Map(list.map((i) => [i.number, new Set((i.labels ?? []).map((l) => (typeof l === "string" ? l : l.name)))]))
+  for (const { number, labels } of answer.issues ?? []) {
+    const missing = labels.filter((l) => !has.get(number)?.has(l))
+    if (missing.length === 0) continue
+    for (const l of missing) await ensureLabel(l)
+    await github(`/repos/${repoName}/issues/${number}/labels`, { method: "POST", body: JSON.stringify({ labels: missing }) })
+    console.log(`#${number}: labelled ${missing.join(", ")}`)
+  }
+  return answer
+}
+
+async function issues() {
+  const name = process.env.GITHUB_EVENT_NAME
+  if (name === "issues") {
+    if (!event.issue || event.issue.pull_request) return console.log("Skipped: not an issue")
+    await postIssues([event.issue])
+    return console.log(`Sent #${event.issue.number} to Flume.`)
+  }
+  if (name !== "schedule" && name !== "workflow_dispatch") return console.log(`Skipped: issues mode runs on issues events and sweeps, not ${name}`)
+  const open = await openIssues()
+  // A few hundred to a post; the last one names every open issue.
+  let answer = {}
+  for (let at = 0; at === 0 || at < open.length; at += PER_POST) {
+    const last = at + PER_POST >= open.length
+    answer = await postIssues(open.slice(at, at + PER_POST), last ? open.map((i) => i.number) : undefined)
+  }
+  console.log(`Swept ${open.length} open ${open.length === 1 ? "issue" : "issues"} into Flume.`)
+  const check = answer.check ?? []
+  if (check.length === 0) return
+  // Flume holds these open but the sweep didn't list them: post what GitHub says of each.
+  const now = []
+  for (const number of check) now.push(await issueNow(number))
+  await postIssues(now)
+  console.log(`Checked ${check.length} more with GitHub: ${now.filter((i) => i.state === "closed").length} closed.`)
 }
 
 async function check() {
@@ -103,6 +214,11 @@ async function sync() {
       repository: repo.full_name,
       defaultBranch: repo.default_branch,
       base: pr.base.ref,
+      // A fork's branch could share a name with one here, so only this repository's branches chain.
+      head: pr.head.repo?.full_name === repo.full_name ? pr.head.ref : null,
+      mergedAt: pr.merged_at ?? null,
+      // An open pull request's merge_commit_sha is GitHub's test merge, so only a merged one sends it.
+      mergeCommit: pr.merged ? (pr.merge_commit_sha ?? null) : null,
       number: pr.number,
       url: pr.html_url,
       title: pr.title ?? "",
@@ -118,24 +234,26 @@ async function sync() {
   })
   const answer = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(`Flume answered ${res.status}: ${answer.error ?? "no reason given"}`)
+  // Flume no longer ignores events; this keeps the Action working against an older server.
   if (answer.ignored) return console.log(`Flume ignored it: ${answer.ignored}`)
   if (answer.comment) await record(answer.comment)
   console.log(answer.comment ?? "Names nothing in Flume.")
 }
 
 try {
-  const why = skipped()
+  const why = mode === "issues" ? null : skipped()
   if (why) console.log(`Skipped: ${why}`)
   else if (mode === "check") await check()
   else if (mode === "sync") await sync()
-  else throw new Error(`mode is check or sync, not ${mode || "empty"}`)
+  else if (mode === "issues") await issues()
+  else throw new Error(`mode is check, sync or issues, not ${mode || "empty"}`)
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error)
   console.log(`::error::${message}`)
   process.exitCode = 1
   // A sync that fails moves nothing in Flume: say so where the author will see it.
   if (mode === "sync" && pr) {
-    const who = pr.user?.login ? `@${pr.user.login}, ` : ""
+    const who = pr.user?.login && pr.user.type !== "Bot" ? `@${pr.user.login}, ` : ""
     await record(`**Flume** · Sync failed\n\n${who}Flume didn't record this pull request event, so nothing it names moved: ${message}`).catch((e) =>
       console.log(`::error::Couldn't comment on the pull request either: ${e instanceof Error ? e.message : e}`),
     )

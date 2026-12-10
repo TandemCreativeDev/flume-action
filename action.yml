@@ -1,17 +1,17 @@
 name: Flume
-description: Checks a pull request names a Flume story or task, and moves them in Flume as the pull request goes (SPEC 8.37).
+description: Checks a pull request names a Flume story or task, moves them in Flume as the pull request goes, and sends issues to Flume for triage (SPEC 8.37).
 inputs:
   mode:
-    description: "check (the ticket check) or sync (send the pull request to Flume)"
+    description: "check (the ticket check), sync (send the pull request to Flume) or issues (send issues to Flume and add the labels it answers with)"
     required: true
   github-token:
-    description: The token that reads reviews and writes the pull request's comments
+    description: The token that reads reviews and issues, and writes the pull request's comments and the issues' labels
     default: ${{ github.token }}
   flume-token:
-    description: "sync: the repository's Flume token, from the project's settings page"
+    description: "sync and issues: the repository's Flume token, from the project's settings page"
     default: ""
   flume-url:
-    description: "sync: Flume's address"
+    description: "sync and issues: Flume's address"
     default: https://flume.zestdev.uk
   no-ticket-label:
     description: "check: the label that lets a pull request through with no key"
