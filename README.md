@@ -83,4 +83,6 @@ The schedule is a daily sweep of every open issue, which catches anything an eve
 
 ## Releases
 
-This repository is published from Flume's own; change it there. `v1` always points at the latest compatible release.
+This repository is published from a private one, so it takes no pull requests. To report a problem or ask for a change, [open an issue](https://github.com/TandemCreativeDev/flume-action/issues) here.
+
+`v1` always points at the latest compatible release. Each release also carries a `v1.x.y` tag: pin one of those to hold a version, or to roll back.
