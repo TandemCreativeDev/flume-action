@@ -1,4 +1,4 @@
-// Flume's GitHub Action (SPEC 8.37, docs/INFRA.md "GitHub"). Three modes:
+// Flume's GitHub Action (SPEC 8.37, docs/INFRA.md "GitHub"). Four modes:
 //
 // - check: fails unless the pull request names a Flume key after Closes,
 //   Fixes, Resolves or Part of, or has the no-ticket label, explaining how to
@@ -14,6 +14,13 @@
 //   dismissed) and the Action adds any it lacks; it never removes a label.
 //   Flume never closes an issue because a sweep left it out: it names the ones
 //   it holds open that weren't listed, and the Action asks GitHub about each.
+// - changelogs: sends every CHANGELOG.md on the default branch, the version
+//   tags and the releases, for the project's team to read in Flume. Always the
+//   whole of it, whatever event ran it, so a file that isn't there is one the
+//   repository deleted; if any of it can't be read, nothing is sent. The same
+//   run sends every example environment file (.env.example and its like) in a
+//   post of its own. The text of a file that could be a real environment is
+//   never asked for, and no example's text is ever printed.
 //
 // The check skips pull requests a bot opened; the sync sends them, and Flume
 // moves nothing they name. Any base counts, so stacked layers are checked and
@@ -195,6 +202,108 @@ async function issues() {
   console.log(`Checked ${check.length} more with GitHub: ${now.filter((i) => i.state === "closed").length} closed.`)
 }
 
+/** Every item of one of GitHub's lists, however many pages. */
+async function everyPage(path) {
+  const all = []
+  for (let page = 1; ; page++) {
+    const batch = await githubRead(`${path}?per_page=100&page=${page}`)
+    if (!Array.isArray(batch)) throw new Error(`GitHub's answer for ${path} wasn't a list`)
+    all.push(...batch)
+    if (batch.length < 100) return all
+  }
+}
+
+/** A file's text, from its blob in the tree. */
+async function textOf(blob) {
+  const { content, encoding } = await githubRead(`/repos/${repoName}/git/blobs/${blob.sha}`)
+  if (encoding !== "base64") throw new Error(`GitHub sent ${blob.path} as ${encoding}, not base64`)
+  return Buffer.from(content, "base64").toString("utf8")
+}
+
+/** A tag that names a version, alone (v1.2.0, 1.2.0) or after a package's name (api/v1.2.0, web@1.2.0). */
+const VERSION_TAG = /^(?:.+[/@_-])?v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.+-]+)?$/
+
+const PACKAGES = ".github/release-packages.json"
+/** Each changelog's tag prefix, where the repository keeps a list of its packages. Without one Flume goes by the folder's name. */
+async function tagPrefixes(tree) {
+  const blob = tree.find((f) => f.type === "blob" && f.path === PACKAGES)
+  if (!blob) return new Map()
+  // Read outside the try: a list that can't be fetched fails the run, or every file would lose its prefix.
+  const text = await textOf(blob)
+  try {
+    const { packages } = JSON.parse(text)
+    const usable = (prefix) => typeof prefix === "string" && prefix.length > 0 && prefix.length <= 200 && !prefix.includes("\0")
+    return new Map(packages.filter((p) => typeof p.changelog === "string" && usable(p.prefix)).map((p) => [p.changelog.replace(/^\.\//, ""), p.prefix]))
+  } catch {
+    console.log(`::warning::${PACKAGES} isn't a list of packages Flume can read, so tags are matched by folder name.`)
+    return new Map()
+  }
+}
+
+/** The default branch's files as one commit has them, and when GitHub's clock says they were read, which orders the post against any other. */
+async function defaultBranchFiles() {
+  const { default_branch: branch } = await githubRead(`/repos/${repoName}`)
+  const head = await fetch(`${api}/repos/${repoName}/commits/${encodeURIComponent(branch)}`, { headers: { authorization: `Bearer ${githubToken}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } })
+  if (!head.ok) throw new Error(`GitHub GET /repos/${repoName}/commits/${branch}: ${head.status} ${await head.text()}`)
+  const readAt = new Date(head.headers.get("date") ?? Date.now()).toISOString()
+  const { commit } = await head.json()
+  const { tree, truncated } = await githubRead(`/repos/${repoName}/git/trees/${commit.tree.sha}?recursive=1`)
+  if (truncated) throw new Error("This repository has more files than GitHub lists at once, so one could be missed. Nothing was sent.")
+  return { readAt, tree }
+}
+
+/** The files whose path matches. A symlink's blob holds only the path it points at, so it is left out. */
+const matching = (tree, pattern) => tree.filter((f) => f.type === "blob" && f.mode !== "120000" && pattern.test(f.path))
+
+/** Posts the whole of one kind to Flume and returns its answer. */
+async function postWhole(token, post) {
+  const res = await fetch(`${input("flume-url", "https://flume.zestdev.uk").replace(/\/+$/, "")}/api/github`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ repository: repoName, ...post }),
+  })
+  const answer = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(`Flume answered ${res.status}: ${answer.error ?? "no reason given"}`)
+  return answer
+}
+
+/** An example environment file, by its own name: core's isEnvExample, which a core test holds this to. */
+const ENV_EXAMPLE = /(?:^|\/)\.env(?:\.[^./]+)*\.(?:example|sample|template)$/i
+
+async function changelogs() {
+  const token = input("flume-token")
+  if (!token) throw new Error("Set the FLUME_TOKEN secret: a repository token from the Flume project's settings page.")
+  const { readAt, tree } = await defaultBranchFiles()
+
+  const prefixes = await tagPrefixes(tree)
+  const files = []
+  for (const blob of matching(tree, /(^|\/)changelog\.md$/i)) {
+    files.push({ path: blob.path, body: await textOf(blob), tagPrefix: prefixes.get(blob.path) ?? null })
+  }
+  const releases = new Map((await everyPage(`/repos/${repoName}/releases`)).filter((r) => !r.draft).map((r) => [r.tag_name, { url: r.html_url, publishedAt: r.published_at ?? null }]))
+  const tags = (await everyPage(`/repos/${repoName}/tags`)).filter((t) => t.name.length <= 255 && VERSION_TAG.test(t.name)).map((t) => ({ name: t.name, release: releases.get(t.name) ?? null }))
+
+  const examples = []
+  for (const blob of matching(tree, ENV_EXAMPLE)) examples.push({ path: blob.path, body: await textOf(blob) })
+
+  // Everything is read before anything is sent. Then each post stands alone: one Flume refuses doesn't hold back the other, and still fails the run.
+  const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`
+  const posts = [
+    { what: `${count(files.length, "changelog")} and ${count(tags.length, "version tag")}`, post: { kind: "changelogs", readAt, files, tags } },
+    { what: count(examples.length, "example environment file"), post: { kind: "env-examples", readAt, files: examples } },
+  ]
+  for (const { what, post } of posts) {
+    try {
+      const answer = await postWhole(token, post)
+      if (answer.ignored) console.log(`Flume already holds a newer reading of this repository, so it ignored ${what}.`)
+      else console.log(`Sent ${what} to Flume: ${answer.changed} changed, ${answer.removed} removed.`)
+    } catch (error) {
+      console.log(`::error::${error instanceof Error ? error.message : error}`)
+      process.exitCode = 1
+    }
+  }
+}
+
 async function check() {
   const result = ticketCheck({ title: pr.title ?? "", body: pr.body ?? "", labels: (pr.labels ?? []).map((l) => l.name) }, input("no-ticket-label", "no-ticket"))
   await sticky("check", result.ok ? null : result.message)
@@ -241,12 +350,13 @@ async function sync() {
 }
 
 try {
-  const why = mode === "issues" ? null : skipped()
+  const why = mode === "issues" || mode === "changelogs" ? null : skipped()
   if (why) console.log(`Skipped: ${why}`)
   else if (mode === "check") await check()
   else if (mode === "sync") await sync()
   else if (mode === "issues") await issues()
-  else throw new Error(`mode is check, sync or issues, not ${mode || "empty"}`)
+  else if (mode === "changelogs") await changelogs()
+  else throw new Error(`mode is check, sync, issues or changelogs, not ${mode || "empty"}`)
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error)
   console.log(`::error::${message}`)

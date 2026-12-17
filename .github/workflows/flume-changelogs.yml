@@ -1,0 +1,39 @@
+# Flume's reusable workflow for a client repository's changelogs, kept apart
+# from flume.yml so a repository that only sends pull requests sends and grants
+# nothing more. A client repository calls it from the short workflow in the
+# README, when a changelog or an example environment file changes on its default
+# branch and on a daily sweep: it sends every CHANGELOG.md, the version tags,
+# the releases and every example environment file to Flume for the project's
+# team to read. Published from Flume's repository by scripts/publish-action.sh
+# (SPEC 8.37, docs/INFRA.md "GitHub").
+name: Flume changelogs
+
+on:
+  workflow_call:
+    inputs:
+      flume-url:
+        description: Flume's address
+        type: string
+        default: https://flume.zestdev.uk
+    secrets:
+      FLUME_TOKEN:
+        description: The repository's token, from the Flume project's settings page
+        required: true
+
+jobs:
+  changelogs:
+    name: changelogs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Each run sends the whole of it, so a waiting run GitHub drops for a newer one loses nothing.
+    concurrency:
+      group: flume-changelogs-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: TandemCreativeDev/flume-action@v1
+        with:
+          mode: changelogs
+          flume-token: ${{ secrets.FLUME_TOKEN }}
+          flume-url: ${{ inputs.flume-url }}
